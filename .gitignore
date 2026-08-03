@@ -1,0 +1,33 @@
+# dependencies
+node_modules/
+admin/node_modules/
+
+# env
+.env
+.env.local
+.env.*.local
+
+# build output
+admin/dist/
+
+# user-config 文件存储
+data/
+
+# logs
+*.log
+server.log
+npm-debug.log*
+
+# redis dump / 本地敏感产物
+*.rdb
+dump.rdb
+memurai-log.txt
+
+# os / ide
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# backups
+backups/
