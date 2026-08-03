@@ -4,7 +4,7 @@ const cloudFnService = require('../src/services/cloud-function.service');
 const { sha256, encryptSecret } = require('../src/utils/crypto');
 const appModel = require('../src/models/app.model');
 
-const B = 'http://localhost:3000';
+const B = 'http://localhost:5175';
 async function req(path, { method = 'GET', token, body } = {}) {
   const h = { 'Content-Type': 'application/json' };
   if (token) h.Authorization = 'Bearer ' + token;

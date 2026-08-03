@@ -1,5 +1,5 @@
 'use strict';
-const BASE = 'http://localhost:3000';
+const BASE = 'http://localhost:5175';
 
 async function req(method, path, headers = {}, body) {
   const opts = { method, headers: { 'Content-Type': 'application/json', ...headers } };

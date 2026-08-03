@@ -1,5 +1,5 @@
 // 后端接口地址（由根目录 .env 的 VITE_API_BASE_URL 配置）
-export const BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
+export const BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:5175';
 
 import type {
   App,

@@ -17,7 +17,7 @@ const SNIPPETS: Record<TabKey, string> = {
 
 const crypto = require('crypto');
 
-const BASE_URL = 'http://你的服务器地址:3000';
+const BASE_URL = 'http://你的服务器地址:5175';
 
 // 应用的 AppID / AppSecret（在后台「应用管理」获取，可重置）
 const APP_ID = 'XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX';
@@ -211,7 +211,7 @@ import secrets
 import hashlib
 import hmac
 
-BASE_URL = 'http://你的服务器地址:3000'
+BASE_URL = 'http://你的服务器地址:5175'
 
 # 应用的 AppID / AppSecret（在后台「应用管理」获取，可重置）
 APP_ID = 'XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX'
@@ -416,7 +416,7 @@ AppSecret = "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
 ' 需应用开启「试用」并勾选「允许设备免费试用」；强制签名模式请改用签名方式（见顶部说明）
 .局部变量 试用数据, 文本型
 试用数据 = "{""appId"":""" + AppID + """,""appSecret"":""" + AppSecret + """,""deviceId"":""" + 设备号 + """,""version"":""1.0.0""}"
-返回文本 = 网页_访问_对象 ("http://你的服务器地址:3000/api/trial", 1, 试用数据, , , , , , , , , , , , , )
+返回文本 = 网页_访问_对象 ("http://你的服务器地址:5175/api/trial", 1, 试用数据, , , , , , , , , , , , , )
 Json对象.解析 (返回文本)
 如果真 (Json对象.取属性对象 ("token").取数据文本 () ≠ "")
     令牌 = Json对象.取属性对象 ("token").取数据文本 ()
@@ -431,7 +431,7 @@ Json对象.解析 (返回文本)
 .局部变量 提交数据, 文本型
 .局部变量 Json对象, 类_json
 提交数据 = "{""appId"":""" + AppID + """,""appSecret"":""" + AppSecret + """,""cardCode"":""" + 卡密 + """,""deviceId"":""" + 设备号 + """,""version"":""1.0.0""}"
-返回文本 = 网页_访问_对象 ("http://你的服务器地址:3000/api/activate", 1, 提交数据, , , , , , , , , , , , , )
+返回文本 = 网页_访问_对象 ("http://你的服务器地址:5175/api/activate", 1, 提交数据, , , , , , , , , , , , , )
 Json对象.解析 (返回文本)
 如果真 (Json对象.取属性对象 ("token").取数据文本 () ≠ "")
     令牌 = Json对象.取属性对象 ("token").取数据文本 ()
@@ -444,7 +444,7 @@ Json对象.解析 (返回文本)
 ' ---------- 2. 校验令牌（带 Authorization 请求头） ----------
 .局部变量 请求头, 文本型
 请求头 = "Authorization: Bearer " + 令牌
-返回文本 = 网页_访问_对象 ("http://你的服务器地址:3000/api/verify", 1, , , , 请求头, , , , , , , , , , )
+返回文本 = 网页_访问_对象 ("http://你的服务器地址:5175/api/verify", 1, , , , 请求头, , , , , , , , , , )
 Json对象.解析 (返回文本)
 如果真 (Json对象.取属性对象 ("valid").取逻辑值 ())
     调试输出 ("校验通过，到期时间：" + Json对象.取属性对象 ("expiresAt").取数据文本 ())
@@ -453,7 +453,7 @@ Json对象.解析 (返回文本)
 如果真结束
 
 ' ---------- 3. 心跳续期 ----------
-返回文本 = 网页_访问_对象 ("http://你的服务器地址:3000/api/heartbeat", 1, , , , 请求头, , , , , , , , , , )
+返回文本 = 网页_访问_对象 ("http://你的服务器地址:5175/api/heartbeat", 1, , , , 请求头, , , , , , , , , , )
 调试输出 ("心跳返回：" + 返回文本)
 
 ' ---------- 4. 调用云函数（明文方式） ----------
@@ -464,7 +464,7 @@ Json对象.解析 (返回文本)
 云函数键 = "b2c3d4e5f6a7b8c9"
 云函数参数 = "{""a"":3,""b"":4}"
 提交数据 = "{""appId"":""" + AppID + """,""appSecret"":""" + AppSecret + """,""fnKey"":""" + 云函数键 + """,""args"":" + 云函数参数 + "}"
-返回文本 = 网页_访问_对象 ("http://你的服务器地址:3000/api/cloud-function/execute", 1, 提交数据, , "Content-Type: application/json", , , , , , , , , , , )
+返回文本 = 网页_访问_对象 ("http://你的服务器地址:5175/api/cloud-function/execute", 1, 提交数据, , "Content-Type: application/json", , , , , , , , , , , )
 Json对象.解析 (返回文本)
 如果真 (Json对象.取属性对象 ("code").取数据文本 () = "0")
     调试输出 ("云函数返回：" + Json对象.取属性对象 ("data").取数据文本 ())
@@ -478,7 +478,7 @@ Json对象.解析 (返回文本)
 
 ' 5.1 保存配置 POST /config/save
 提交数据 = "{""userId"":""user_001"",""projectName"":""my_project"",""configIndex"":""setting_1"",""passcode"":""my_pass"",""config"":{""delay"":1000,""loop"":10}}"
-返回文本 = 网页_访问_对象 ("http://你的服务器地址:3000/config/save", 1, 提交数据, , "Content-Type: application/json", , , , , , , , , , , )
+返回文本 = 网页_访问_对象 ("http://你的服务器地址:5175/config/save", 1, 提交数据, , "Content-Type: application/json", , , , , , , , , , , )
 Json对象.解析 (返回文本)
 如果真 (Json对象.取属性对象 ("ok").取逻辑值 ())
     调试输出 ("配置保存成功")
@@ -487,7 +487,7 @@ Json对象.解析 (返回文本)
 如果真结束
 
 ' 5.2 读取配置 GET /config/get（参数走 query）
-返回文本 = 网页_访问_对象 ("http://你的服务器地址:3000/config/get?userId=user_001&projectName=my_project&configIndex=setting_1&passcode=my_pass", 0, , , , , , , , , , , , , , )
+返回文本 = 网页_访问_对象 ("http://你的服务器地址:5175/config/get?userId=user_001&projectName=my_project&configIndex=setting_1&passcode=my_pass", 0, , , , , , , , , , , , , , )
 Json对象.解析 (返回文本)
 如果真 (Json对象.取属性对象 ("ok").取逻辑值 ())
     调试输出 ("读取配置：" + Json对象.取属性对象 ("data").取属性对象 ("config").取数据文本 ())
@@ -496,7 +496,7 @@ Json对象.解析 (返回文本)
 如果真结束
 
 ' 5.3 列出项目下配置索引 GET /config/list/:userId/:projectName
-返回文本 = 网页_访问_对象 ("http://你的服务器地址:3000/config/list/user_001/my_project", 0, , , , , , , , , , , , , , )
+返回文本 = 网页_访问_对象 ("http://你的服务器地址:5175/config/list/user_001/my_project", 0, , , , , , , , , , , , , , )
 Json对象.解析 (返回文本)
 调试输出 ("配置索引：" + Json对象.取属性对象 ("configIndexes").取数据文本 ())
 `,
@@ -509,7 +509,7 @@ zm.Init            // 初始化插件
 
 ' ============ 0. 常量配置 ============
 Dim BASE_URL, APP_ID, APP_SECRET, CARD_CODE, DEVICE_ID
-BASE_URL = "http://你的服务器地址:3000"
+BASE_URL = "http://你的服务器地址:5175"
 APP_ID = "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
 APP_SECRET = "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
 CARD_CODE = "A1B2C3D4"          ' 卡密编号（留空 "" 表示走免费试用）

@@ -14,7 +14,7 @@ if (jwtSecret === 'change-me') {
 }
 
 module.exports = {
-  port: Number(process.env.PORT || 3000),
+  port: Number(process.env.PORT || 5175),
   nodeEnv,
   jwtSecret,
   corsOrigins: (process.env.CORS_ORIGINS || '')

@@ -1,6 +1,6 @@
 /* 验证签名鉴权升级：签名激活 / 明文兼容 / 防重放 / 防篡改 / 防过期 */
 const crypto = require('crypto');
-const BASE = 'http://localhost:3000';
+const BASE = 'http://localhost:5175';
 
 async function req(path, { method = 'GET', token, body } = {}) {
   const headers = { 'Content-Type': 'application/json' };

@@ -1,5 +1,5 @@
 /* 验证 POINTS_PRICE_NOT_SET：应用只设置部分卡型价格 */
-const BASE = 'http://localhost:3000';
+const BASE = 'http://localhost:5175';
 const log = (...a) => console.log(...a);
 
 async function req(path, { method = 'GET', token, body } = {}) {

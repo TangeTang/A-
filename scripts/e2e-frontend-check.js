@@ -1,5 +1,5 @@
 /* 临时 E2E 验证脚本：登录系统 + 积分 + 日志 全链路 */
-const BASE = 'http://localhost:3000';
+const BASE = 'http://localhost:5175';
 const log = (...a) => console.log(...a);
 const results = [];
 function check(name, cond, extra = '') {

@@ -1,6 +1,6 @@
 'use strict';
 
-const BASE = 'http://localhost:3000';
+const BASE = 'http://localhost:5175';
 const ADMIN_KEY = 'change-me';
 const adminHeaders = { 'x-admin-api-key': ADMIN_KEY, 'Content-Type': 'application/json' };
 
