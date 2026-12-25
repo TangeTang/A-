@@ -68,12 +68,14 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   }
   if (!res.ok) {
     let message = `请求失败 (${res.status})`;
-    try {
-      const body = await res.json();
-      message = body.message || message;
-    } catch {
-      const text = await res.text();
-      if (text) message = `${message}: ${text}`;
+    const raw = await res.text(); // 只读取一次 body（304/204 时为空）
+    if (raw) {
+      try {
+        const body = JSON.parse(raw);
+        message = body.message || message;
+      } catch {
+        message = `${message}: ${raw}`;
+      }
     }
     throw new Error(message);
   }
