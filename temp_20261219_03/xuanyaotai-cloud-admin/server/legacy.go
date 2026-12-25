@@ -70,12 +70,14 @@ func (s *Server) handleLegacyAdmin(w http.ResponseWriter, r *http.Request, actio
 		token := randHex(24)
 		expires := now + 7*86400
 		_, _ = s.db.Exec(ctx, `DELETE FROM sessions WHERE expires_at<$1`, now)
-		_, err = s.db.Exec(ctx, `INSERT INTO sessions(token,username,admin_id,created_at,expires_at,ip,ua) VALUES($1,$2,$3,$4,$5,$6,$7)`,
-			token, username, admin.ID, now, expires, ip, truncate(r.UserAgent(), 200))
+		_, err = s.db.Exec(ctx, `INSERT INTO sessions(token,username,admin_id,created_at,expires_at,ip,ua,last_seen_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+			token, username, admin.ID, now, expires, ip, truncate(r.UserAgent(), 200), now)
 		if err != nil {
 			fail(w, 500, "server_error", "登录失败")
 			return
 		}
+		// 单点登录：同一账号只保留最新会话
+		_, _ = s.db.Exec(ctx, `DELETE FROM sessions WHERE username=$1 AND token<>$2`, username, token)
 		_, _ = s.db.Exec(ctx, `UPDATE admins SET last_login_at=$1 WHERE id=$2`, now, admin.ID)
 		s.addLog(ctx, "default", "login", "", "", ip, "管理员登录", username)
 		ok(w, map[string]any{"token": token, "username": username, "expires_at": expires})

@@ -395,9 +395,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "server_error", "登录失败，请稍后重试")
 		return
 	}
-	// 单账号最多保留 5 个有效会话，超出后自动踢掉最早的
-	_, _ = s.db.Exec(ctx, `DELETE FROM sessions WHERE username=$1 AND expires_at>$2 AND token NOT IN (
-		SELECT token FROM sessions WHERE username=$1 AND expires_at>$2 ORDER BY created_at DESC LIMIT 5)`, username, now)
+	// 单点登录：同一账号只允许一处在线，新登录会立即顶掉其他设备上的会话
+	if kick, kerr := s.db.Exec(ctx, `DELETE FROM sessions WHERE username=$1 AND token<>$2`, username, token); kerr == nil && kick.RowsAffected() > 0 {
+		s.addLog(ctx, "default", "login_kick", "", "", ip, "新登录使 "+username+" 的 "+itoa(int(kick.RowsAffected()))+" 个旧会话下线", username)
+	}
 	_, _ = s.db.Exec(ctx, `UPDATE admins SET last_login_at=$1 WHERE id=$2`, now, admin.ID)
 	s.addLog(ctx, "default", "login", "", "", ip, "管理员登录", username)
 	s.recordLogin(ctx, username, true, ip, r.UserAgent(), "登录成功")
