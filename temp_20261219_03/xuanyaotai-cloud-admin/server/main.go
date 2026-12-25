@@ -174,6 +174,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/users/save", s.apiUsersSave)
 	mux.HandleFunc("POST /api/v1/users/delete", s.apiUsersDelete)
 	mux.HandleFunc("POST /api/v1/users/handover", s.apiUsersHandover)
+	mux.HandleFunc("GET /api/v1/users/handover_preview", s.apiUsersHandoverPreview)
 	mux.HandleFunc("GET /api/v1/users/audit", s.apiUsersAudit)
 	mux.HandleFunc("GET /api/v1/users/sessions", s.apiUsersSessions)
 	mux.HandleFunc("POST /api/v1/users/kick", s.apiUsersKick)

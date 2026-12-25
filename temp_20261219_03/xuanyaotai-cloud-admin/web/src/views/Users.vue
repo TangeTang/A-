@@ -1,5 +1,5 @@
 <script setup>
-import { ref, reactive, computed, onMounted, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
 import { get, post } from '../api'
@@ -20,9 +20,22 @@ const view = ref('tree') // tree | flat
 const q = ref('')
 const collapsed = ref([])
 const selected = ref([])
-const perf = ref({ items: [], totals: {} })
+const perf = ref({ items: [], totals: {}, range_label: '今天' })
 const perfLoading = ref(false)
 const perfLoaded = ref(false)
+const perfRange = ref('today')
+const perfAppId = ref('')
+// 成员筛选与分页（树形且未筛选时分页不生效，避免层级被截断）
+const fRole = ref('')
+const fStatus = ref('')
+const fOnline = ref(false)
+const page = ref(1)
+const pageSize = 20
+const moreOpenId = ref(0)
+const clientIp = ref('')
+const isNarrow = ref(typeof window !== 'undefined' && window.innerWidth < 760)
+// 编辑弹窗分组折叠
+const secOpen = reactive({ base: true, perm: false, sec: false })
 
 const modalOpen = ref(false)
 const form = reactive({
@@ -33,11 +46,13 @@ const form = reactive({
 
 // 交接
 const handoverOpen = ref(false)
-const handoverForm = reactive({ fromId: 0, fromName: '', toId: 0 })
+const handoverForm = reactive({ fromId: 0, fromName: '', toId: 0, disableFrom: false })
+const handoverPreview = ref(null)
+const handoverLoading = ref(false)
 
 // 批量
 const batchOpen = ref(false)
-const batchForm = reactive({ action: 'disable', appScope: [], subQuota: 0 })
+const batchForm = reactive({ action: 'disable', appScope: [], subQuota: 0, template: '', parentId: 0 })
 const batchBusy = ref(false)
 
 // 模板管理
@@ -52,6 +67,7 @@ const auditTab = ref('changes')
 const auditItems = ref([])
 const loginItems = ref([])
 const auditLoading = ref(false)
+const auditHasMore = ref(false)
 
 // 会话抽屉
 const sessOpen = ref(false)
@@ -143,10 +159,29 @@ const rows = computed(() => {
   }
   return out
 })
-const allChecked = computed(() => rows.value.length > 0 && rows.value.every((u) => selected.value.includes(u.id)))
+// 角色 / 状态 / 在线筛选
+const filteredRows = computed(() => {
+  let list = rows.value
+  if (fRole.value) list = list.filter((u) => u.role === fRole.value)
+  if (fStatus.value === 'active') list = list.filter((u) => !u.disabled)
+  else if (fStatus.value === 'disabled') list = list.filter((u) => u.disabled)
+  if (fOnline.value) list = list.filter((u) => u.online > 0)
+  return list
+})
+// 树形且无筛选时不分页，保证层级完整；平铺 / 搜索 / 筛选后按页展示
+const noPaging = computed(() => view.value === 'tree' && !q.value.trim() && !fRole.value && !fStatus.value && !fOnline.value)
+const paged = computed(() => {
+  if (noPaging.value) return filteredRows.value
+  const start = (page.value - 1) * pageSize
+  return filteredRows.value.slice(start, start + pageSize)
+})
+const totalPages = computed(() => Math.max(1, Math.ceil(filteredRows.value.length / pageSize)))
+const indentPx = (depth) => (isNarrow.value ? 10 : 18) * (depth || 0) + 'px'
+watch([q, fRole, fStatus, fOnline, view], () => { page.value = 1 })
+const allChecked = computed(() => paged.value.length > 0 && paged.value.every((u) => selected.value.includes(u.id)))
 function toggleAll() {
   if (allChecked.value) selected.value = []
-  else selected.value = rows.value.map((u) => u.id)
+  else selected.value = paged.value.map((u) => u.id)
 }
 function toggleSelect(id) {
   const i = selected.value.indexOf(id)
@@ -162,20 +197,28 @@ const appNames = (u) => {
 }
 const appName = (id) => (apps.value.find((a) => a.app_id === id) || {}).name || id
 
-async function load() {
-  loading.value = true
+async function load(quiet = false) {
+  if (!quiet) loading.value = true
   try {
     const d = await get('/users')
     items.value = d.items || []
     me.value = d.me || {}
-    try {
-      const ap = await get('/apps')
-      apps.value = ap.items || []
-    } catch (e) { /* 无应用权限时忽略 */ }
+    if (!apps.value.length) {
+      try {
+        const ap = await get('/apps')
+        apps.value = ap.items || []
+      } catch (e) { /* 无应用权限时忽略 */ }
+    }
+    if (!clientIp.value) {
+      try {
+        const mm = await get('/auth/me')
+        clientIp.value = mm.client_ip || ''
+      } catch (e) { /* 忽略 */ }
+    }
   } catch (e) {
-    toast(e.message, 'error')
+    if (!quiet) toast(e.message, 'error')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 async function loadTemplates() {
@@ -191,8 +234,8 @@ async function switchTab(t) {
 async function loadPerf() {
   perfLoading.value = true
   try {
-    const d = await get('/users/performance')
-    perf.value = { items: d.items || [], totals: d.totals || {} }
+    const d = await get('/users/performance', { range: perfRange.value, app_id: perfAppId.value })
+    perf.value = { items: d.items || [], totals: d.totals || {}, range_label: d.range_label || '今天' }
     perfLoaded.value = true
   } catch (e) {
     toast(e.message, 'error')
@@ -200,6 +243,33 @@ async function loadPerf() {
     perfLoading.value = false
   }
 }
+// 业绩导出 CSV：直接把当前筛选结果导出，便于线下核对
+function exportPerf() {
+  if (!perf.value.items.length) {
+    toast('当前没有可导出的业绩数据', 'error')
+    return
+  }
+  const label = perf.value.range_label || '今天'
+  const head = ['排名', '成员', '角色', '上级', '发卡数', '已激活', '激活率(%)', label + '新增', label + '激活', '批次', '批次卡密', '活跃设备', '下级', '在线', '最近登录']
+  const rows = perf.value.items.map((p, i) => [
+    i + 1, p.username, ROLE_LABELS[p.role] || p.role, p.parent_name || '', p.cards, p.used,
+    Number(p.active_rate || 0).toFixed(1), p.today, p.today_act, p.batches, p.batch_cards,
+    p.devices, p.children, p.online > 0 ? '在线' : '离线', p.last_login_at ? fmtTS(p.last_login_at) : ''
+  ])
+  const csv = '\ufeff' + [head, ...rows]
+    .map((r) => r.map((v) => '"' + String(v === undefined || v === null ? '' : v).replace(/"/g, '""') + '"').join(','))
+    .join('\r\n')
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = '成员业绩_' + label + '.csv'
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 3000)
+}
+watch([perfRange, perfAppId], () => { if (perfLoaded.value) loadPerf() })
 
 // ---------- 新增 / 编辑 ----------
 function openCreate() {
@@ -214,6 +284,9 @@ function openCreate() {
     totpRequired: false, ipAllow: '', forceRelogin: false, templateKey: ''
   })
   err.value = ''
+  secOpen.base = true
+  secOpen.perm = false
+  secOpen.sec = false
   modalOpen.value = true
 }
 function openEdit(u) {
@@ -225,6 +298,9 @@ function openEdit(u) {
     totpRequired: !!u.totp_required, ipAllow: u.login_ip_allow || '', forceRelogin: false, templateKey: ''
   })
   err.value = ''
+  secOpen.base = true
+  secOpen.perm = false
+  secOpen.sec = false
   modalOpen.value = true
 }
 function applyTemplate(key) {
@@ -233,6 +309,9 @@ function applyTemplate(key) {
   form.role = t.role
   form.permsCustom = true
   form.perms = [...(t.perms || [])]
+  const scope = t.app_scope || []
+  form.appScopeOn = scope.length > 0
+  form.appScope = [...scope]
   toast('已套用模板「' + t.name + '」', 'info')
 }
 // 角色变化时，若未开启自定义权限则同步为该角色的默认权限
@@ -248,6 +327,13 @@ watch(
     if (on && !form.perms.length) form.perms = defaultModules(form.role)
   }
 )
+// 一键把当前 IP 加入白名单，避免把自己锁在门外
+function addMyIp() {
+  if (!clientIp.value) return
+  const list = (form.ipAllow || '').split(/[,，\s;]+/).filter(Boolean)
+  if (!list.includes(clientIp.value)) list.push(clientIp.value)
+  form.ipAllow = list.join(', ')
+}
 async function save() {
   err.value = ''
   if (!form.id && !/^[a-zA-Z0-9_.-]{2,32}$/.test(form.username.trim())) {
@@ -273,6 +359,13 @@ async function save() {
   if (form.appScopeOn && !form.appScope.length) {
     err.value = '开启应用范围后至少选择一个应用'
     return
+  }
+  if (form.ipAllow && clientIp.value && (form.id === (auth.user && auth.user.id) || form.role === 'owner')) {
+    const list = form.ipAllow.split(/[,，\s;]+/).filter(Boolean)
+    if (!list.includes(clientIp.value)) {
+      err.value = '当前 IP（' + clientIp.value + '）不在白名单内，保存后该账号将无法登录，请先点「加入当前 IP」'
+      return
+    }
   }
   busy.value = true
   try {
@@ -318,20 +411,44 @@ async function remove(u) {
 }
 
 // ---------- 交接 ----------
-function openHandover(u) {
+async function openHandover(u) {
   handoverForm.fromId = u.id
   handoverForm.fromName = u.username
   handoverForm.toId = 0
+  handoverForm.disableFrom = false
+  handoverPreview.value = null
   handoverOpen.value = true
+  handoverLoading.value = true
+  try {
+    handoverPreview.value = await get('/users/handover_preview', { from_id: u.id })
+  } catch (e) {
+    handoverPreview.value = null
+  } finally {
+    handoverLoading.value = false
+  }
 }
 async function doHandover() {
   if (!handoverForm.toId) {
     toast('请选择接收成员', 'error')
     return
   }
+  const to = items.value.find((x) => x.id === handoverForm.toId)
+  const pv = handoverPreview.value || {}
+  const extra = handoverForm.disableFrom ? '\n同时会停用「' + handoverForm.fromName + '」并踢下线。' : ''
+  const ok = await confirmDialog({
+    title: '确认离职交接',
+    message: `将把「${handoverForm.fromName}」名下 ${pv.cards ?? 0} 张卡密、${pv.batches ?? 0} 个批次转移给「${to ? to.username : ''}」，此操作不可撤销。${extra}`,
+    okText: '确认交接',
+    danger: true
+  })
+  if (!ok) return
   busy.value = true
   try {
-    const d = await post('/users/handover', { from_id: handoverForm.fromId, to_id: handoverForm.toId })
+    const d = await post('/users/handover', {
+      from_id: handoverForm.fromId,
+      to_id: handoverForm.toId,
+      disable_from: !!handoverForm.disableFrom
+    })
     toast(d.message || '交接完成')
     handoverOpen.value = false
     load()
@@ -345,10 +462,13 @@ async function doHandover() {
 }
 
 // ---------- 批量 ----------
+const batchText = { disable: '批量停用账号', enable: '批量启用账号', app_scope: '批量设置应用范围', sub_quota: '批量设置下级名额', template: '批量套用权限模板', parent: '批量调整上级归属' }
 function openBatch(action) {
   batchForm.action = action
   batchForm.appScope = []
   batchForm.subQuota = 0
+  batchForm.template = ''
+  batchForm.parentId = 0
   batchOpen.value = true
 }
 async function doBatch() {
@@ -356,13 +476,27 @@ async function doBatch() {
     toast('开启应用范围后至少选择一个应用', 'error')
     return
   }
+  if (batchForm.action === 'template' && !batchForm.template) {
+    toast('请选择要套用的权限模板', 'error')
+    return
+  }
+  // 批量操作影响面大，统一二次确认
+  const ok = await confirmDialog({
+    title: '确认批量操作',
+    message: `将对已选中的 ${selected.value.length} 个成员执行「${batchText[batchForm.action] || batchForm.action}」，无权限或受保护的账号会自动跳过。确定继续吗？`,
+    okText: '确认执行',
+    danger: batchForm.action === 'disable' || batchForm.action === 'template'
+  })
+  if (!ok) return
   batchBusy.value = true
   try {
     const d = await post('/users/batch', {
       ids: selected.value,
       action: batchForm.action,
       app_scope: batchForm.appScope,
-      sub_quota: Number(batchForm.subQuota || 0)
+      sub_quota: Number(batchForm.subQuota || 0),
+      template: batchForm.template,
+      parent_id: Number(batchForm.parentId || 0)
     })
     toast(d.message || '批量操作完成')
     batchOpen.value = false
@@ -378,7 +512,9 @@ async function doBatch() {
 // ---------- 变更记录 / 登录历史 ----------
 const actionLabels = {
   create: '新增成员', update: '修改权限', delete: '删除成员', handover: '离职交接', kick: '强制下线',
-  batch_disable: '批量停用', batch_enable: '批量启用', batch_app_scope: '批量改应用范围', batch_sub_quota: '批量改下级名额'
+  password: '修改密码', '2fa_enable': '开启两步验证', '2fa_disable': '关闭两步验证', templates: '权限模板变更',
+  batch_disable: '批量停用', batch_enable: '批量启用', batch_app_scope: '批量改应用范围',
+  batch_sub_quota: '批量改下级名额', batch_template: '批量套用模板', batch_parent: '批量调整上级'
 }
 const actionLabel = (a) => actionLabels[a] || a
 async function openAudit(u) {
@@ -386,11 +522,29 @@ async function openAudit(u) {
   auditTab.value = 'changes'
   auditItems.value = []
   loginItems.value = []
+  auditHasMore.value = false
   auditOpen.value = true
   auditLoading.value = true
   try {
     const d = await get('/users/audit', { id: u.id })
     auditItems.value = d.items || []
+    auditHasMore.value = !!d.has_more
+  } catch (e) {
+    toast(e.message, 'error')
+  } finally {
+    auditLoading.value = false
+  }
+}
+// 变更记录分页：按 before_id 游标向前翻，避免一次拉取过多
+async function loadMoreAudit() {
+  if (!auditTarget.value || !auditItems.value.length) return
+  auditLoading.value = true
+  try {
+    const last = auditItems.value[auditItems.value.length - 1]
+    const d = await get('/users/audit', { id: auditTarget.value.id, before_id: last.id })
+    const more = d.items || []
+    auditItems.value = auditItems.value.concat(more)
+    auditHasMore.value = !!d.has_more
   } catch (e) {
     toast(e.message, 'error')
   } finally {
@@ -465,11 +619,28 @@ async function kick() {
 // ---------- 权限模板 ----------
 async function openTemplates() {
   if (!templates.value.length) await loadTemplates()
-  tplForm.items = templates.value.map((t) => ({ key: t.key, name: t.name, role: t.role, desc: t.desc || '', perms: [...(t.perms || [])] }))
+  tplForm.items = templates.value.map((t) => ({ key: t.key, name: t.name, role: t.role, desc: t.desc || '', perms: [...(t.perms || [])], app_scope: [...(t.app_scope || [])] }))
   tplOpen.value = true
 }
 function addTpl() {
-  tplForm.items.push({ key: 'tpl' + Date.now(), name: '新模板', role: 'operator', desc: '', perms: [] })
+  tplForm.items.push({ key: 'tpl' + Date.now(), name: '新模板', role: 'operator', desc: '', perms: [], app_scope: [] })
+}
+// 恢复系统默认模板（不直接保存，仍需点击保存生效）
+async function restoreDefaultTemplates() {
+  const ok = await confirmDialog({
+    title: '恢复默认模板',
+    message: '将把模板列表恢复为系统内置的 5 个默认模板，当前自定义模板会被覆盖。恢复后仍需点击「保存模板」才会生效。',
+    okText: '恢复默认',
+    danger: true
+  })
+  if (!ok) return
+  try {
+    const d = await get('/users/templates', { defaults: '1' })
+    tplForm.items = (d.items || []).map((t) => ({ key: t.key, name: t.name, role: t.role, desc: t.desc || '', perms: [...(t.perms || [])], app_scope: [...(t.app_scope || [])] }))
+    toast('已载入默认模板，请确认后保存', 'info')
+  } catch (e) {
+    toast(e.message, 'error')
+  }
 }
 async function saveTemplates() {
   for (const t of tplForm.items) {
@@ -491,9 +662,41 @@ async function saveTemplates() {
   }
 }
 
+function toggleMore(id) {
+  moreOpenId.value = moreOpenId.value === id ? 0 : id
+}
+// Esc 依次关闭抽屉 / 弹窗
+function onKeydown(e) {
+  if (e.key !== 'Escape') return
+  if (auditOpen.value) auditOpen.value = false
+  else if (sessOpen.value) sessOpen.value = false
+  else if (moreOpenId.value) moreOpenId.value = 0
+  else if (modalOpen.value) modalOpen.value = false
+  else if (handoverOpen.value) handoverOpen.value = false
+  else if (batchOpen.value) batchOpen.value = false
+  else if (tplOpen.value) tplOpen.value = false
+}
+function onResize() {
+  isNarrow.value = window.innerWidth < 760
+}
+// 在线状态 30 秒静默轮询，避免面板长时间停留后在线状态过期
+let pollTimer = 0
 onMounted(() => {
   load()
   loadTemplates()
+  window.addEventListener('keydown', onKeydown)
+  window.addEventListener('resize', onResize)
+  pollTimer = window.setInterval(() => {
+    if (document.hidden) return
+    if (tab.value !== 'members') return
+    if (modalOpen.value || handoverOpen.value || batchOpen.value || tplOpen.value || auditOpen.value || sessOpen.value) return
+    load(true)
+  }, 30000)
+})
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('resize', onResize)
+  if (pollTimer) window.clearInterval(pollTimer)
 })
 </script>
 
@@ -532,6 +735,20 @@ onMounted(() => {
             <Icon name="search" :size="15" />
             <input class="input" v-model="q" placeholder="搜索用户名 / 上级 / 角色" />
           </div>
+          <template v-if="tab === 'members'">
+            <select class="select" style="width:110px" v-model="fRole">
+              <option value="">全部角色</option>
+              <option v-for="r in ['owner','admin','operator','viewer']" :key="r" :value="r">{{ ROLE_LABELS[r] }}</option>
+            </select>
+            <select class="select" style="width:104px" v-model="fStatus">
+              <option value="">全部状态</option>
+              <option value="active">正常</option>
+              <option value="disabled">已停用</option>
+            </select>
+            <label class="row small" style="gap:6px;align-items:center;cursor:pointer">
+              <input type="checkbox" v-model="fOnline" style="accent-color:#38bdf8" /> 仅在线
+            </label>
+          </template>
           <div v-if="tab === 'members'" class="seg">
             <button :class="{ active: view === 'tree' }" @click="view = 'tree'">树形</button>
             <button :class="{ active: view === 'flat' }" @click="view = 'flat'">平铺</button>
@@ -545,6 +762,8 @@ onMounted(() => {
         <button class="btn btn-xs" @click="openBatch('enable')">批量启用</button>
         <button class="btn btn-ghost btn-xs" @click="openBatch('app_scope')">设置应用范围</button>
         <button class="btn btn-ghost btn-xs" @click="openBatch('sub_quota')">设置下级名额</button>
+        <button class="btn btn-ghost btn-xs" @click="openBatch('template')">套用模板</button>
+        <button v-if="isOwner" class="btn btn-ghost btn-xs" @click="openBatch('parent')">调整上级</button>
         <button class="btn btn-ghost btn-xs" @click="selected = []">取消选择</button>
       </div>
     </div>
@@ -563,12 +782,12 @@ onMounted(() => {
           </thead>
           <tbody>
             <tr v-if="loading"><td colspan="11"><div class="loading-row"><span class="spinner"></span> 加载中…</div></td></tr>
-            <tr v-else-if="!rows.length"><td colspan="11"><div class="empty">没有匹配的成员</div></td></tr>
+            <tr v-else-if="!paged.length"><td colspan="11"><div class="empty">没有匹配的成员</div></td></tr>
             <template v-else>
-              <tr v-for="u in rows" :key="u.id">
+              <tr v-for="u in paged" :key="u.id">
                 <td><input type="checkbox" :checked="selected.includes(u.id)" @change="toggleSelect(u.id)" /></td>
                 <td>
-                  <div class="row" :style="{ paddingLeft: (u.depth || 0) * 18 + 'px' }" style="gap:6px">
+                  <div class="row" :style="{ paddingLeft: indentPx(u.depth) }" style="gap:6px">
                     <button v-if="hasChildren(u)" class="tree-toggle" type="button" @click="toggleCollapse(u.id)">
                       <Icon name="chevron" :size="13" :style="{ transform: collapsed.includes(u.id) ? 'rotate(-90deg)' : 'none' }" />
                     </button>
@@ -593,12 +812,22 @@ onMounted(() => {
                 <td class="hide-sm small muted nowrap">{{ u.last_login_at ? fmtTS(u.last_login_at) : '从未登录' }}</td>
                 <td class="hide-sm"><span class="small muted nowrap">{{ subSummary(u) }}</span></td>
                 <td>
-                  <div class="actions" style="justify-content:flex-end;flex-wrap:wrap">
+                  <div class="actions act-cell" style="justify-content:flex-end;flex-wrap:wrap">
                     <button class="btn btn-ghost btn-xs" @click="openEdit(u)"><Icon name="edit" :size="12" /> 编辑</button>
                     <button class="btn btn-ghost btn-xs" @click="openAudit(u)"><Icon name="clock" :size="12" /> 记录</button>
-                    <button class="btn btn-ghost btn-xs" @click="openSessions(u)"><Icon name="globe" :size="12" /> 会话</button>
-                    <button class="btn btn-ghost btn-xs" @click="openHandover(u)"><Icon name="refresh" :size="12" /> 交接</button>
-                    <button v-if="!(auth.user && u.id === auth.user.id)" class="btn btn-danger btn-xs" @click="remove(u)"><Icon name="trash" :size="12" /></button>
+                    <span class="act-wide">
+                      <button class="btn btn-ghost btn-xs" @click="openSessions(u)"><Icon name="globe" :size="12" /> 会话</button>
+                      <button class="btn btn-ghost btn-xs" @click="openHandover(u)"><Icon name="refresh" :size="12" /> 交接</button>
+                      <button v-if="!(auth.user && u.id === auth.user.id)" class="btn btn-danger btn-xs" @click="remove(u)"><Icon name="trash" :size="12" /></button>
+                    </span>
+                    <span class="act-more">
+                      <button class="btn btn-ghost btn-xs" @click.stop="toggleMore(u.id)">更多 <Icon name="chevron" :size="12" /></button>
+                      <div v-if="moreOpenId === u.id" class="more-menu">
+                        <button class="more-item" @click="moreOpenId = 0; openSessions(u)"><Icon name="globe" :size="12" /> 在线会话</button>
+                        <button class="more-item" @click="moreOpenId = 0; openHandover(u)"><Icon name="refresh" :size="12" /> 离职交接</button>
+                        <button v-if="!(auth.user && u.id === auth.user.id)" class="more-item danger" @click="moreOpenId = 0; remove(u)"><Icon name="trash" :size="12" /> 删除成员</button>
+                      </div>
+                    </span>
                   </div>
                 </td>
               </tr>
@@ -606,20 +835,38 @@ onMounted(() => {
           </tbody>
         </table>
       </div>
+      <div class="row" style="justify-content:space-between;align-items:center;gap:8px;margin-top:10px;flex-wrap:wrap">
+        <span class="small muted">共 {{ filteredRows.length }} 位成员{{ noPaging ? '' : ' · 第 ' + page + ' / ' + totalPages + ' 页' }}</span>
+        <div v-if="!noPaging" class="row" style="gap:8px">
+          <button class="btn btn-ghost btn-xs" :disabled="page <= 1" @click="page--">上一页</button>
+          <button class="btn btn-ghost btn-xs" :disabled="page >= totalPages" @click="page++">下一页</button>
+        </div>
+      </div>
     </div>
 
     <!-- 业绩排行 -->
     <div v-else class="card" style="padding:14px 16px">
-      <div class="row" style="gap:10px;flex-wrap:wrap;margin-bottom:10px">
+      <div class="row" style="gap:10px;flex-wrap:wrap;margin-bottom:10px;align-items:center">
+        <select class="select" style="width:120px" v-model="perfRange">
+          <option value="today">今天</option>
+          <option value="7d">近 7 天</option>
+          <option value="30d">近 30 天</option>
+          <option value="all">全部时间</option>
+        </select>
+        <select class="select" style="width:150px" v-model="perfAppId">
+          <option value="">全部应用</option>
+          <option v-for="a in apps" :key="a.app_id" :value="a.app_id">{{ a.name }}</option>
+        </select>
+        <button class="btn btn-ghost btn-sm" @click="exportPerf"><Icon name="download" :size="14" /> 导出 CSV</button>
         <span class="badge info plain">总发卡 {{ perf.totals.cards || 0 }}</span>
         <span class="badge ok plain">已激活 {{ perf.totals.used || 0 }}</span>
-        <span class="badge warn plain">今日新增 {{ perf.totals.today || 0 }}</span>
+        <span class="badge warn plain">{{ perf.range_label || '今天' }}新增 {{ perf.totals.today || 0 }}</span>
         <span class="badge muted plain">活跃设备 {{ perf.totals.devices || 0 }}</span>
       </div>
       <div class="table-wrap">
         <table class="tbl">
           <thead>
-            <tr><th>排名</th><th>成员</th><th>角色</th><th class="hide-sm">上级</th><th>发卡数</th><th>已激活</th><th>激活率</th><th>今日新增</th><th class="hide-sm">批次</th><th class="hide-sm">活跃设备</th><th class="hide-sm">下级</th><th>在线</th><th class="hide-sm">最近登录</th></tr>
+            <tr><th>排名</th><th>成员</th><th>角色</th><th class="hide-sm">上级</th><th>发卡数</th><th>已激活</th><th>激活率</th><th>{{ perf.range_label || '今天' }}新增</th><th class="hide-sm">批次</th><th class="hide-sm">活跃设备</th><th class="hide-sm">下级</th><th>在线</th><th class="hide-sm">最近登录</th></tr>
           </thead>
           <tbody>
             <tr v-if="perfLoading"><td colspan="13"><div class="loading-row"><span class="spinner"></span> 统计中…</div></td></tr>
@@ -651,124 +898,152 @@ onMounted(() => {
       <div v-if="!isOwner" class="hint small" style="margin-bottom:10px">
         你只能管理自己及下级账号：可选角色不能高于你自己，功能权限与应用范围也必须是你的子集。
       </div>
-      <div class="form-grid">
-        <div v-if="form.role !== 'owner'" class="field full">
-          <label>套用权限模板</label>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <select class="select grow" v-model="form.templateKey" @change="applyTemplate(form.templateKey)">
-              <option value="">选择模板一键套用（可选）</option>
-              <option v-for="t in usableTemplates" :key="t.key" :value="t.key">{{ t.name }} · {{ ROLE_LABELS[t.role] }} · {{ (t.perms || []).length }} 项权限</option>
+      <div class="form-sec">
+        <button type="button" class="sec-head" @click="secOpen.base = !secOpen.base">
+          <span>基础信息</span>
+          <Icon name="chevron" :size="14" :style="{ transform: secOpen.base ? 'none' : 'rotate(-90deg)' }" />
+        </button>
+        <div v-show="secOpen.base" class="form-grid">
+          <div class="field">
+            <label>用户名 <span class="req">*</span></label>
+            <input class="input" v-model="form.username" :disabled="!!form.id" maxlength="32" placeholder="2-32 位字母/数字/下划线" />
+          </div>
+          <div class="field">
+            <label>角色</label>
+            <select class="select" v-model="form.role" :disabled="editingSelf">
+              <option v-for="r in roleOptions" :key="r" :value="r">{{ ROLE_LABELS[r] }}（{{ r }}）</option>
             </select>
-            <button type="button" class="btn btn-ghost btn-sm" @click="openTemplates">管理模板</button>
           </div>
-          <span class="form-hint">模板只会填充角色与功能权限，仍可继续手工微调</span>
+          <div class="field">
+            <label>上级</label>
+            <select class="select" v-model.number="form.parentId" :disabled="!isOwner || editingSelf">
+              <option :value="0">直属于所有者</option>
+              <option v-for="u in parentOptions" :key="u.id" :value="u.id">{{ u.username }}（{{ ROLE_LABELS[u.role] || u.role }}）</option>
+            </select>
+            <span class="form-hint">{{ isOwner ? '选择后该成员由所选账号管理' : '你的下级账号自动挂在你自己名下' }}</span>
+          </div>
+          <div class="field">
+            <label>可开下级数量</label>
+            <input class="input" type="number" min="0" :max="isOwner ? 20 : (me.sub_quota || 0)" v-model.number="form.subQuota" />
+            <span class="form-hint">{{ isOwner ? '0 表示不允许再开下级；上级账号可继续分配名额' : '不能超过你自己的剩余名额（' + (me.sub_quota || 0) + '）' }}</span>
+          </div>
+          <div class="field full">
+            <label>{{ form.id ? '重置密码' : '初始密码' }} <span v-if="!form.id" class="req">*</span></label>
+            <input class="input" type="password" v-model="form.password" autocomplete="new-password" :placeholder="form.id ? '留空表示不修改密码' : '至少 10 位'" />
+            <span class="form-hint">修改密码后该成员的已有登录会话会被强制下线</span>
+          </div>
         </div>
-        <div class="field">
-          <label>用户名 <span class="req">*</span></label>
-          <input class="input" v-model="form.username" :disabled="!!form.id" maxlength="32" placeholder="2-32 位字母/数字/下划线" />
-        </div>
-        <div class="field">
-          <label>角色</label>
-          <select class="select" v-model="form.role" :disabled="editingSelf">
-            <option v-for="r in roleOptions" :key="r" :value="r">{{ ROLE_LABELS[r] }}（{{ r }}）</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>上级</label>
-          <select class="select" v-model.number="form.parentId" :disabled="!isOwner || editingSelf">
-            <option :value="0">直属于所有者</option>
-            <option v-for="u in parentOptions" :key="u.id" :value="u.id">{{ u.username }}（{{ ROLE_LABELS[u.role] || u.role }}）</option>
-          </select>
-          <span class="form-hint">{{ isOwner ? '选择后该成员由所选账号管理' : '你的下级账号自动挂在你自己名下' }}</span>
-        </div>
-        <div class="field">
-          <label>可开下级数量</label>
-          <input class="input" type="number" min="0" :max="isOwner ? 20 : (me.sub_quota || 0)" v-model.number="form.subQuota" />
-          <span class="form-hint">{{ isOwner ? '0 表示不允许再开下级；上级账号可继续分配名额' : '不能超过你自己的剩余名额（' + (me.sub_quota || 0) + '）' }}</span>
-        </div>
-        <div class="field full">
-          <label>{{ form.id ? '重置密码' : '初始密码' }} <span v-if="!form.id" class="req">*</span></label>
-          <input class="input" type="password" v-model="form.password" autocomplete="new-password" :placeholder="form.id ? '留空表示不修改密码' : '至少 10 位'" />
-          <span class="form-hint">修改密码后该成员的已有登录会话会被强制下线</span>
-        </div>
-        <div class="field full">
-          <label class="row" style="justify-content:space-between">
-            <span>功能权限</span>
-            <span class="row" style="gap:8px;align-items:center">
-              <span class="small muted">{{ form.role === 'owner' ? '全部模块' : (form.permsCustom ? '自定义' : '跟随角色默认') }}</span>
-              <span v-if="form.role !== 'owner'" class="switch">
-                <input type="checkbox" v-model="form.permsCustom" :disabled="editingSelf" />
-                <i></i>
-              </span>
-            </span>
-          </label>
-          <span class="form-hint">
-            {{ form.role === 'owner'
-              ? '所有者固定拥有全部功能权限，如需限制请先改为其他角色'
-              : '打开开关后可逐个勾选该成员能访问的功能模块；角色仍决定模块内的操作深度（只读 / 运营 / 配置）' }}
-          </span>
-          <div v-if="form.role !== 'owner'" class="perm-grid" :class="{ locked: !form.permsCustom || editingSelf }">
-            <div v-for="g in groups" :key="g.label" class="perm-group">
-              <div class="perm-group-title">{{ g.label }}</div>
-              <label v-for="m in g.items" :key="m.key" class="perm-item" :class="{ on: form.perms.includes(m.key) }">
-                <input type="checkbox" :value="m.key" v-model="form.perms" :disabled="!form.permsCustom || editingSelf || (ownModules && !ownModules.includes(m.key))" />
-                <span>{{ m.label }}</span>
-              </label>
+      </div>
+
+      <div class="form-sec">
+        <button type="button" class="sec-head" @click="secOpen.perm = !secOpen.perm">
+          <span>功能权限与应用范围</span>
+          <Icon name="chevron" :size="14" :style="{ transform: secOpen.perm ? 'none' : 'rotate(-90deg)' }" />
+        </button>
+        <div v-show="secOpen.perm" class="form-grid">
+          <div v-if="form.role !== 'owner'" class="field full">
+            <label>套用权限模板</label>
+            <div class="row" style="gap:8px;flex-wrap:wrap">
+              <select class="select grow" v-model="form.templateKey" @change="applyTemplate(form.templateKey)">
+                <option value="">选择模板一键套用（可选）</option>
+                <option v-for="t in usableTemplates" :key="t.key" :value="t.key">{{ t.name }} · {{ ROLE_LABELS[t.role] }} · {{ (t.perms || []).length }} 项权限</option>
+              </select>
+              <button type="button" class="btn btn-ghost btn-sm" @click="openTemplates">管理模板</button>
             </div>
+            <span class="form-hint">模板会填充角色、功能权限与应用范围，仍可继续手工微调</span>
           </div>
-          <div v-if="form.permsCustom && form.role !== 'owner' && !editingSelf" class="row" style="gap:8px;margin-top:8px">
-            <button type="button" class="btn btn-ghost btn-xs" @click="form.perms = defaultModules(form.role)">恢复角色默认</button>
-            <button type="button" class="btn btn-ghost btn-xs" @click="form.perms = []">全部清空</button>
-          </div>
-          <span v-if="editingSelf" class="form-hint">不能修改自己的权限，避免把自己锁在门外</span>
-        </div>
-        <div class="field full">
-          <label class="row" style="justify-content:space-between">
-            <span>可操作应用</span>
-            <span class="row" style="gap:8px;align-items:center">
-              <span class="small muted">{{ form.role === 'owner' ? '全部应用' : (form.appScopeOn ? '指定应用' : '全部应用') }}</span>
-              <span v-if="form.role !== 'owner'" class="switch">
-                <input type="checkbox" v-model="form.appScopeOn" :disabled="editingSelf" />
-                <i></i>
+          <div class="field full">
+            <label class="row" style="justify-content:space-between">
+              <span>功能权限</span>
+              <span class="row" style="gap:8px;align-items:center">
+                <span class="small muted">{{ form.role === 'owner' ? '全部模块' : (form.permsCustom ? '自定义' : '跟随角色默认') }}</span>
+                <span v-if="form.role !== 'owner'" class="switch">
+                  <input type="checkbox" v-model="form.permsCustom" :disabled="editingSelf" />
+                  <i></i>
+                </span>
               </span>
-            </span>
-          </label>
-          <span class="form-hint">
-            {{ form.role === 'owner' ? '所有者固定可操作全部应用' : '开启后该账号只能看到、发放所勾选应用的卡密与数据，未勾选的应用不会出现在列表里' }}
-          </span>
-          <div v-if="form.role !== 'owner' && form.appScopeOn" class="perm-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));max-height:180px">
-            <label v-for="a in apps" :key="a.app_id" class="perm-item" :class="{ on: form.appScope.includes(a.app_id) }">
-              <input type="checkbox" :value="a.app_id" v-model="form.appScope" :disabled="editingSelf" />
-              <span>{{ a.name }}<span class="small muted"> · {{ a.app_id }}</span></span>
             </label>
-            <div v-if="!apps.length" class="small muted">暂无可选应用</div>
+            <span class="form-hint">
+              {{ form.role === 'owner'
+                ? '所有者固定拥有全部功能权限，如需限制请先改为其他角色'
+                : '打开开关后可逐个勾选该成员能访问的功能模块；角色仍决定模块内的操作深度（只读 / 运营 / 配置）' }}
+            </span>
+            <div v-if="form.role !== 'owner'" class="perm-grid" :class="{ locked: !form.permsCustom || editingSelf }">
+              <div v-for="g in groups" :key="g.label" class="perm-group">
+                <div class="perm-group-title">{{ g.label }}</div>
+                <label v-for="m in g.items" :key="m.key" class="perm-item" :class="{ on: form.perms.includes(m.key) }">
+                  <input type="checkbox" :value="m.key" v-model="form.perms" :disabled="!form.permsCustom || editingSelf || (ownModules && !ownModules.includes(m.key))" />
+                  <span>{{ m.label }}</span>
+                </label>
+              </div>
+            </div>
+            <div v-if="form.permsCustom && form.role !== 'owner' && !editingSelf" class="row" style="gap:8px;margin-top:8px">
+              <button type="button" class="btn btn-ghost btn-xs" @click="form.perms = defaultModules(form.role)">恢复角色默认</button>
+              <button type="button" class="btn btn-ghost btn-xs" @click="form.perms = []">全部清空</button>
+            </div>
+            <span v-if="editingSelf" class="form-hint">不能修改自己的权限，避免把自己锁在门外</span>
           </div>
-          <span v-if="editingSelf" class="form-hint">不能修改自己的应用范围</span>
+          <div class="field full">
+            <label class="row" style="justify-content:space-between">
+              <span>可操作应用</span>
+              <span class="row" style="gap:8px;align-items:center">
+                <span class="small muted">{{ form.role === 'owner' ? '全部应用' : (form.appScopeOn ? '指定应用' : '全部应用') }}</span>
+                <span v-if="form.role !== 'owner'" class="switch">
+                  <input type="checkbox" v-model="form.appScopeOn" :disabled="editingSelf" />
+                  <i></i>
+                </span>
+              </span>
+            </label>
+            <span class="form-hint">
+              {{ form.role === 'owner' ? '所有者固定可操作全部应用' : '开启后该账号只能看到、发放所勾选应用的卡密与数据，未勾选的应用不会出现在列表里' }}
+            </span>
+            <div v-if="form.role !== 'owner' && form.appScopeOn" class="perm-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));max-height:180px">
+              <label v-for="a in apps" :key="a.app_id" class="perm-item" :class="{ on: form.appScope.includes(a.app_id) }">
+                <input type="checkbox" :value="a.app_id" v-model="form.appScope" :disabled="editingSelf" />
+                <span>{{ a.name }}<span class="small muted"> · {{ a.app_id }}</span></span>
+              </label>
+              <div v-if="!apps.length" class="small muted">暂无可选应用</div>
+            </div>
+            <span v-if="editingSelf" class="form-hint">不能修改自己的应用范围</span>
+          </div>
         </div>
-        <div class="field full">
-          <label class="row" style="justify-content:space-between">
-            <span>强制开启两步验证</span>
-            <span class="switch"><input type="checkbox" v-model="form.totpRequired" :disabled="!isOwner || editingSelf" /><i></i></span>
-          </label>
-          <span class="form-hint">开启后该成员必须先绑定 TOTP 才能使用后台功能；仅所有者可调整</span>
-        </div>
-        <div class="field full">
-          <label>登录 IP 白名单</label>
-          <input class="input" v-model="form.ipAllow" :disabled="!isOwner || editingSelf" placeholder="留空表示不限制，例如：1.2.3.4, 10.0.0.0/24" />
-          <span class="form-hint">支持多个 IP 或网段（CIDR），逗号分隔；不在名单内的 IP 无法登录该账号。请确认自己的 IP 后再启用，避免锁死账号</span>
-        </div>
-        <div v-if="form.id && !editingSelf" class="field full">
-          <label class="row" style="justify-content:space-between">
-            <span>保存后强制该成员重新登录</span>
-            <span class="switch"><input type="checkbox" v-model="form.forceRelogin" /><i></i></span>
-          </label>
-          <span class="form-hint">勾选后该成员当前会话立即失效，重新登录后新权限才会生效</span>
-        </div>
-        <div class="field full">
-          <label class="row" style="justify-content:space-between">
-            <span>停用账号</span>
-            <span class="switch"><input type="checkbox" v-model="form.disabled" :disabled="editingSelf" /><i></i></span>
-          </label>
+      </div>
+
+      <div class="form-sec">
+        <button type="button" class="sec-head" @click="secOpen.sec = !secOpen.sec">
+          <span>安全与登录</span>
+          <Icon name="chevron" :size="14" :style="{ transform: secOpen.sec ? 'none' : 'rotate(-90deg)' }" />
+        </button>
+        <div v-show="secOpen.sec" class="form-grid">
+          <div class="field full">
+            <label class="row" style="justify-content:space-between">
+              <span>强制开启两步验证</span>
+              <span class="switch"><input type="checkbox" v-model="form.totpRequired" :disabled="!isOwner || editingSelf" /><i></i></span>
+            </label>
+            <span class="form-hint">开启后该成员必须先绑定 TOTP 才能使用后台功能；仅所有者可调整</span>
+          </div>
+          <div class="field full">
+            <label>登录 IP 白名单</label>
+            <input class="input" v-model="form.ipAllow" :disabled="!isOwner || editingSelf" placeholder="留空表示不限制，例如：1.2.3.4, 10.0.0.0/24" />
+            <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:6px;align-items:center">
+              <span class="small muted">当前 IP：{{ clientIp || '获取中…' }}</span>
+              <button v-if="isOwner && !editingSelf" type="button" class="btn btn-ghost btn-xs" :disabled="!clientIp" @click="addMyIp">加入当前 IP</button>
+            </div>
+            <span class="form-hint">支持多个 IP 或网段（CIDR），逗号分隔；不在名单内的 IP 无法登录该账号。给本人或所有者设置时必须包含当前 IP，避免锁死账号</span>
+          </div>
+          <div v-if="form.id && !editingSelf" class="field full">
+            <label class="row" style="justify-content:space-between">
+              <span>保存后强制该成员重新登录</span>
+              <span class="switch"><input type="checkbox" v-model="form.forceRelogin" /><i></i></span>
+            </label>
+            <span class="form-hint">勾选后该成员当前会话立即失效，重新登录后新权限才会生效</span>
+          </div>
+          <div class="field full">
+            <label class="row" style="justify-content:space-between">
+              <span>停用账号</span>
+              <span class="switch"><input type="checkbox" v-model="form.disabled" :disabled="editingSelf" /><i></i></span>
+            </label>
+          </div>
         </div>
       </div>
       <div v-if="err" style="color:#fca5a5;font-size:12.5px;margin-top:10px">{{ err }}</div>
@@ -781,12 +1056,23 @@ onMounted(() => {
     <!-- 离职交接 -->
     <Modal v-model="handoverOpen" title="离职交接" width="480px">
       <div class="hint">把「{{ handoverForm.fromName }}」名下卡密与批次的创建人转移给另一位成员。交接后这些数据会归到接收人名下，业绩与数据范围都会随之变化。</div>
+      <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center">
+        <span class="badge info plain">待交接卡密 {{ handoverLoading ? '统计中…' : (handoverPreview ? handoverPreview.cards : '—') }}</span>
+        <span class="badge muted plain">待交接批次 {{ handoverLoading ? '统计中…' : (handoverPreview ? handoverPreview.batches : '—') }}</span>
+      </div>
       <div class="field" style="margin-top:12px">
         <label>接收成员</label>
         <select class="select" v-model.number="handoverForm.toId">
           <option :value="0">请选择接收成员</option>
           <option v-for="u in handoverTargets" :key="u.id" :value="u.id">{{ u.username }}（{{ ROLE_LABELS[u.role] || u.role }}）</option>
         </select>
+      </div>
+      <div class="field" style="margin-top:12px">
+        <label class="row" style="justify-content:space-between">
+          <span>顺便停用原成员</span>
+          <span class="switch"><input type="checkbox" v-model="handoverForm.disableFrom" /><i></i></span>
+        </label>
+        <span class="form-hint">勾选后交接完成会同时停用「{{ handoverForm.fromName }}」并踢下线，适合已离职的成员</span>
       </div>
       <div class="hint small muted" style="margin-top:10px">建议先交接再停用或删除成员，避免历史卡密失去归属。</div>
       <template #footer>
@@ -805,7 +1091,25 @@ onMounted(() => {
           <option value="enable">批量启用账号</option>
           <option value="app_scope">批量设置可操作应用</option>
           <option value="sub_quota">批量设置可开下级数量</option>
+          <option value="template">批量套用权限模板</option>
+          <option v-if="isOwner" value="parent">批量调整上级归属</option>
         </select>
+      </div>
+      <div v-if="batchForm.action === 'template'" class="field">
+        <label>选择权限模板</label>
+        <select class="select" v-model="batchForm.template">
+          <option value="">请选择模板</option>
+          <option v-for="t in usableTemplates" :key="t.key" :value="t.key">{{ t.name }} · {{ ROLE_LABELS[t.role] }} · {{ (t.perms || []).length }} 项权限</option>
+        </select>
+        <span class="form-hint">套用后会用模板的角色、功能权限与应用范围覆盖这些成员，并强制其重新登录</span>
+      </div>
+      <div v-if="batchForm.action === 'parent'" class="field">
+        <label>新的上级</label>
+        <select class="select" v-model.number="batchForm.parentId">
+          <option :value="0">直属于所有者</option>
+          <option v-for="u in items" :key="u.id" :value="u.id">{{ u.username }}（{{ ROLE_LABELS[u.role] || u.role }}）</option>
+        </select>
+        <span class="form-hint">仅有所有者可批量调整上级归属，不能把成员挂到它自己的下级下面</span>
       </div>
       <div v-if="batchForm.action === 'app_scope'" class="perm-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));max-height:220px">
         <label v-for="a in apps" :key="a.app_id" class="perm-item" :class="{ on: batchForm.appScope.includes(a.app_id) }">
@@ -828,7 +1132,7 @@ onMounted(() => {
 
     <!-- 权限模板管理 -->
     <Modal v-model="tplOpen" title="权限模板" width="760px">
-      <div class="hint">在新增或编辑成员时可直接套用模板，一键填充角色与功能权限。</div>
+      <div class="hint">在新增、编辑或批量操作成员时可直接套用模板，一键填充角色、功能权限与应用范围。</div>
       <div v-for="(t, i) in tplForm.items" :key="t.key" class="tpl-card">
         <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
           <input class="input" style="max-width:150px" v-model="t.name" placeholder="模板名称" />
@@ -844,9 +1148,18 @@ onMounted(() => {
             <span>{{ m.label }}</span>
           </label>
         </div>
+        <div class="small muted" style="margin-top:8px">可操作应用（不勾选表示全部应用）</div>
+        <div class="perm-grid" style="grid-template-columns:repeat(3,minmax(0,1fr));max-height:110px">
+          <label v-for="a in apps" :key="a.app_id" class="perm-item" :class="{ on: (t.app_scope || []).includes(a.app_id) }">
+            <input type="checkbox" :value="a.app_id" v-model="t.app_scope" />
+            <span>{{ a.name }}</span>
+          </label>
+          <div v-if="!apps.length" class="small muted">暂无可选应用</div>
+        </div>
       </div>
       <button type="button" class="btn btn-ghost btn-sm" style="margin-top:10px" @click="addTpl"><Icon name="plus" :size="13" /> 新增模板</button>
       <template #footer>
+        <button class="btn btn-ghost" @click="restoreDefaultTemplates">恢复默认</button>
         <button class="btn btn-ghost" @click="tplOpen = false">取消</button>
         <button class="btn" :disabled="tplBusy" @click="saveTemplates">{{ tplBusy ? '保存中…' : '保存模板' }}</button>
       </template>
@@ -885,6 +1198,7 @@ onMounted(() => {
                 </div>
                 <div v-if="!a.changes.length" class="small muted">无字段变化</div>
               </div>
+              <button v-if="auditHasMore" class="btn btn-ghost btn-sm" style="width:100%" :disabled="auditLoading" @click="loadMoreAudit">{{ auditLoading ? '加载中…' : '加载更多记录' }}</button>
             </div>
             <div v-else>
               <div v-if="!loginItems.length" class="empty">暂无登录记录</div>
@@ -912,20 +1226,20 @@ onMounted(() => {
         </div>
         <div class="drawer-body">
           <div class="row" style="justify-content:space-between;gap:8px;margin-bottom:12px">
-            <span class="small muted">共 {{ sessItems.length }} 个在线会话</span>
+            <span class="small muted">共 {{ sessItems.length }} 个会话，其中在线 {{ sessItems.filter((s) => s.online).length }} 个</span>
             <button class="btn btn-danger btn-sm" :disabled="!sessItems.length || kickBusy" @click="kick">{{ kickBusy ? '处理中…' : '全部强制下线' }}</button>
           </div>
           <div v-if="sessLoading" class="loading-row"><span class="spinner"></span> 加载中…</div>
           <template v-else>
-            <div v-if="!sessItems.length" class="empty">当前没有在线会话</div>
+            <div v-if="!sessItems.length" class="empty">当前没有有效会话</div>
             <div v-for="(s, idx) in sessItems" :key="idx" class="audit-item">
               <div class="row" style="justify-content:space-between;gap:8px">
-                <span class="badge plain ok">在线</span>
+                <span class="badge" :class="s.online ? 'plain ok' : 'muted'">{{ s.online ? '在线' : '离线' }}</span>
                 <span class="small muted">{{ fmtTS(s.created_at) }}</span>
               </div>
               <div class="small" style="margin-top:4px">IP：{{ s.ip || '—' }}</div>
               <div class="small muted" style="word-break:break-all">{{ s.ua }}</div>
-              <div class="small muted">有效期至 {{ fmtTS(s.expires_at) }}</div>
+              <div class="small muted">最近活跃 {{ fmtTS(s.last_seen_at) }} · 有效期至 {{ fmtTS(s.expires_at) }}</div>
             </div>
           </template>
         </div>
@@ -1067,5 +1381,84 @@ onMounted(() => {
 .audit-new {
   color: #1d4ed8;
   font-weight: 600;
+}
+.form-sec {
+  border: 1px solid rgba(12, 27, 51, 0.08);
+  border-radius: 12px;
+  margin-bottom: 10px;
+  overflow: hidden;
+}
+.sec-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  background: rgba(241, 247, 255, 0.7);
+  border: 0;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.sec-head:hover {
+  background: rgba(226, 238, 252, 0.9);
+}
+.form-sec .form-grid {
+  padding: 12px;
+}
+.act-wide {
+  display: contents;
+}
+.act-more {
+  display: none;
+  position: relative;
+}
+.more-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 20;
+  min-width: 132px;
+  padding: 6px;
+  border-radius: 10px;
+  background: #fff;
+  border: 1px solid rgba(12, 27, 51, 0.1);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.more-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 9px;
+  border: 0;
+  background: transparent;
+  border-radius: 7px;
+  font-size: 12.5px;
+  color: var(--ink);
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+}
+.more-item:hover {
+  background: rgba(56, 189, 248, 0.1);
+}
+.more-item.danger {
+  color: #dc2626;
+}
+@media (max-width: 760px) {
+  .act-wide {
+    display: none;
+  }
+  .act-more {
+    display: inline-block;
+  }
+  .form-sec .form-grid {
+    padding: 10px 8px;
+  }
 }
 </style>

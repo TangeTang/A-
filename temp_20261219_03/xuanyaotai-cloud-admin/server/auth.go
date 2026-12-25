@@ -126,10 +126,15 @@ func (s *Server) authenticate(r *http.Request) *Actor {
 		var username, role, supportName, rawPerms, rawApps string
 		var supportEnabled, totpEnabled, totpRequired bool
 		var adminID, parentID int64
+		var lastSeen int64
 		var subQuota int
-		err := s.db.QueryRow(ctx, `SELECT a.id,a.username,a.role,COALESCE(a.support_name,''),COALESCE(a.support_enabled,TRUE),COALESCE(a.totp_enabled,FALSE),COALESCE(a.totp_required,FALSE),COALESCE(a.perms,''),COALESCE(a.parent_id,0),COALESCE(a.sub_quota,0),COALESCE(a.app_scope,'') FROM sessions s JOIN admins a ON a.username=s.username
-			WHERE s.token=$1 AND s.expires_at>$2 AND a.disabled=FALSE`, tok, nowUnix()).Scan(&adminID, &username, &role, &supportName, &supportEnabled, &totpEnabled, &totpRequired, &rawPerms, &parentID, &subQuota, &rawApps)
+		err := s.db.QueryRow(ctx, `SELECT a.id,a.username,a.role,COALESCE(a.support_name,''),COALESCE(a.support_enabled,TRUE),COALESCE(a.totp_enabled,FALSE),COALESCE(a.totp_required,FALSE),COALESCE(a.perms,''),COALESCE(a.parent_id,0),COALESCE(a.sub_quota,0),COALESCE(a.app_scope,''),COALESCE(s.last_seen_at,0) FROM sessions s JOIN admins a ON a.username=s.username
+			WHERE s.token=$1 AND s.expires_at>$2 AND a.disabled=FALSE`, tok, nowUnix()).Scan(&adminID, &username, &role, &supportName, &supportEnabled, &totpEnabled, &totpRequired, &rawPerms, &parentID, &subQuota, &rawApps, &lastSeen)
 		if err == nil {
+			// 节流刷新会话活跃时间（60 秒一次），用于判定真实在线状态，避免每个请求都写库
+			if nowUnix()-lastSeen > 60 {
+				_, _ = s.db.Exec(ctx, `UPDATE sessions SET last_seen_at=$1 WHERE token=$2`, nowUnix(), tok)
+			}
 			actor := &Actor{ID: adminID, Name: username, Role: role, Via: "session", SupportName: supportName, SupportEnabled: supportEnabled, TOTPEnabled: totpEnabled, RequireTOTP: totpRequired, ParentID: parentID, SubQuota: subQuota}
 			actor.Perms = moduleSet(role, rawPerms)
 			actor.AppScope = parseAppScope(role, rawApps)
@@ -383,13 +388,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	now := nowUnix()
 	token := randHex(24)
 	expires := now + 7*86400
-	_, _ = s.db.Exec(ctx, `DELETE FROM sessions WHERE expires_at<$1`, now)
-	_, err = s.db.Exec(ctx, `INSERT INTO sessions(token,username,admin_id,created_at,expires_at,ip,ua) VALUES($1,$2,$3,$4,$5,$6,$7)
-		ON CONFLICT (token) DO NOTHING`, token, username, admin.ID, now, expires, ip, truncate(r.UserAgent(), 200))
+	s.cleanupSessions(ctx)
+	_, err = s.db.Exec(ctx, `INSERT INTO sessions(token,username,admin_id,created_at,expires_at,ip,ua,last_seen_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+		ON CONFLICT (token) DO NOTHING`, token, username, admin.ID, now, expires, ip, truncate(r.UserAgent(), 200), now)
 	if err != nil {
 		fail(w, 500, "server_error", "登录失败，请稍后重试")
 		return
 	}
+	// 单账号最多保留 5 个有效会话，超出后自动踢掉最早的
+	_, _ = s.db.Exec(ctx, `DELETE FROM sessions WHERE username=$1 AND expires_at>$2 AND token NOT IN (
+		SELECT token FROM sessions WHERE username=$1 AND expires_at>$2 ORDER BY created_at DESC LIMIT 5)`, username, now)
 	_, _ = s.db.Exec(ctx, `UPDATE admins SET last_login_at=$1 WHERE id=$2`, now, admin.ID)
 	s.addLog(ctx, "default", "login", "", "", ip, "管理员登录", username)
 	s.recordLogin(ctx, username, true, ip, r.UserAgent(), "登录成功")
@@ -439,7 +447,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		user["perms_custom"] = false
 		user["app_scope"] = actor.AppScope
 	}
-	ok(w, map[string]any{"user": user, "server_time": nowUnix(), "app_version": appVersion})
+	ok(w, map[string]any{"user": user, "client_ip": clientIP(r), "server_time": nowUnix(), "app_version": appVersion})
 }
 
 func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
@@ -477,6 +485,8 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	_, _ = s.db.Exec(ctx, `DELETE FROM sessions WHERE username=$1`, admin.Username)
 	s.addLog(ctx, "default", "password_change", "", "", clientIP(r), "管理员修改密码", actor.Name)
+	s.auditAdmin(ctx, admin.ID, admin.Username, actor.Name, "password", clientIP(r),
+		map[string]any{"password": ""}, map[string]any{"password": "已修改"})
 	ok(w, map[string]any{"message": "密码已修改，请重新登录"})
 }
 
@@ -535,6 +545,8 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 	}
 	_, _ = s.db.Exec(ctx, `UPDATE admins SET totp_enabled=TRUE WHERE id=$1`, admin.ID)
 	s.addLog(ctx, "default", "2fa_enable", "", "", clientIP(r), "开启两步验证", actor.Name)
+	s.auditAdmin(ctx, admin.ID, admin.Username, actor.Name, "2fa_enable", clientIP(r),
+		map[string]any{"totp_enabled": false}, map[string]any{"totp_enabled": true})
 	ok(w, map[string]any{"message": "两步验证已开启"})
 }
 
@@ -557,6 +569,8 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 	}
 	_, _ = s.db.Exec(ctx, `UPDATE admins SET totp_enabled=FALSE, totp_secret='' WHERE id=$1`, admin.ID)
 	s.addLog(ctx, "default", "2fa_disable", "", "", clientIP(r), "关闭两步验证", actor.Name)
+	s.auditAdmin(ctx, admin.ID, admin.Username, actor.Name, "2fa_disable", clientIP(r),
+		map[string]any{"totp_enabled": true}, map[string]any{"totp_enabled": false})
 	ok(w, map[string]any{"message": "两步验证已关闭"})
 }
 
@@ -657,9 +671,9 @@ func (s *Server) apiUsersList(w http.ResponseWriter, r *http.Request) {
 		}
 		all = append(all, it)
 	}
-	// 在线会话数（按用户名聚合），用于列表显示在线圆点
+	// 在线会话数（最近 5 分钟内有请求的有效会话），用于列表显示在线圆点
 	online := map[string]int{}
-	if orows, oerr := s.db.Query(ctx, `SELECT username, COUNT(*) FROM sessions WHERE expires_at>$1 GROUP BY username`, nowUnix()); oerr == nil {
+	if orows, oerr := s.db.Query(ctx, `SELECT username, COUNT(*) FROM sessions WHERE expires_at>$1 AND COALESCE(NULLIF(last_seen_at,0),created_at)>$2 GROUP BY username`, nowUnix(), nowUnix()-onlineWindow); oerr == nil {
 		defer orows.Close()
 		for orows.Next() {
 			var n string
@@ -888,6 +902,12 @@ func (s *Server) apiUsersSave(w http.ResponseWriter, r *http.Request) {
 		parentID = targetParent
 		totpRequired = targetTOTPReq
 		ipAllow = targetIPAllow
+	}
+	// 防自锁：给本人或所有者设置登录 IP 白名单时，必须包含当前操作 IP，
+	// 否则保存后该账号会立刻无法登录后台。
+	if ipAllow != "" && (targetName == actor.Name || targetRole == "owner") && !ipAllowed(ipAllow, clientIP(r)) {
+		fail(w, 400, "ip_lockout", "当前 IP（"+clientIP(r)+"）不在新的白名单内，保存后该账号将无法登录，请先把当前 IP 加入白名单")
+		return
 	}
 	if targetRole == "owner" && (role != "owner" || disabled) {
 		var owners int64

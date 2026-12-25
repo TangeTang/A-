@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
 // 团队成员增强能力：离职交接、变更审计、会话管理、业绩统计、批量操作、权限模板、
@@ -65,6 +66,26 @@ func (s *Server) recordLogin(ctx context.Context, username string, success bool,
 	_, _ = s.db.Exec(ctx, `DELETE FROM admin_logins WHERE created_at<$1`, nowUnix()-30*86400)
 }
 
+// ---------- 会话工具 ----------
+
+// onlineWindow 判定「真实在线」的活跃时间窗口：最近 5 分钟内有请求。
+const onlineWindow int64 = 300
+
+var lastSessionCleanup int64
+
+// cleanupSessions 低频清理过期会话（10 分钟一次），避免每次登录都做全表删除。
+func (s *Server) cleanupSessions(ctx context.Context) {
+	now := nowUnix()
+	prev := atomic.LoadInt64(&lastSessionCleanup)
+	if now-prev < 600 {
+		return
+	}
+	if !atomic.CompareAndSwapInt64(&lastSessionCleanup, prev, now) {
+		return
+	}
+	_, _ = s.db.Exec(ctx, `DELETE FROM sessions WHERE expires_at<$1`, now)
+}
+
 // ---------- 审计 ----------
 
 func (s *Server) auditAdmin(ctx context.Context, targetID int64, targetName, operator, action, ip string, before, after map[string]any) {
@@ -108,6 +129,8 @@ var auditFieldLabels = map[string]string{
 	"handover_to":     "交接给",
 	"handover_cards":  "交接卡密数量",
 	"handover_batch":  "交接批次数量",
+	"totp_enabled":    "两步验证",
+	"user_templates":  "权限模板数量",
 }
 
 func auditValueText(v any) string {
@@ -168,7 +191,14 @@ func (s *Server) apiUsersAudit(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403, "forbidden", "只能查看自己及下级账号的变更记录")
 		return
 	}
-	rows, err := s.db.Query(ctx, `SELECT id,operator,action,before_json,after_json,ip,created_at FROM admin_audit WHERE target_id=$1 ORDER BY id DESC LIMIT 120`, id)
+	beforeID := queryInt(r, "before_id", 0)
+	query := `SELECT id,operator,action,before_json,after_json,ip,created_at FROM admin_audit WHERE target_id=$1 ORDER BY id DESC LIMIT 60`
+	args := []any{id}
+	if beforeID > 0 {
+		query = `SELECT id,operator,action,before_json,after_json,ip,created_at FROM admin_audit WHERE target_id=$1 AND id<$2 ORDER BY id DESC LIMIT 60`
+		args = append(args, beforeID)
+	}
+	rows, err := s.db.Query(ctx, query, args...)
 	if err != nil {
 		fail(w, 500, "server_error", "查询失败")
 		return
@@ -207,7 +237,7 @@ func (s *Server) apiUsersAudit(w http.ResponseWriter, r *http.Request) {
 		sort.SliceStable(changes, func(i, j int) bool { return changes[i]["label"] < changes[j]["label"] })
 		items = append(items, map[string]any{"id": rid, "operator": operator, "action": action, "changes": changes, "ip": ip, "created_at": created})
 	}
-	ok(w, map[string]any{"username": name, "items": items})
+	ok(w, map[string]any{"username": name, "items": items, "has_more": len(items) >= 60})
 }
 
 // ---------- 离职交接 ----------
@@ -254,12 +284,42 @@ func (s *Server) apiUsersHandover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cardN, batchN := int(cards.RowsAffected()), int(batches.RowsAffected())
-	s.auditAdmin(ctx, fromID, fromName, actor.Name, "handover", clientIP(r),
-		map[string]any{"handover_to": "", "handover_cards": int64(0), "handover_batch": int64(0)},
-		map[string]any{"handover_to": toName, "handover_cards": int64(cardN), "handover_batch": int64(batchN)})
+	before := map[string]any{"handover_to": "", "handover_cards": int64(0), "handover_batch": int64(0)}
+	after := map[string]any{"handover_to": toName, "handover_cards": int64(cardN), "handover_batch": int64(batchN)}
+	msg := fmt.Sprintf("已把 %d 张卡密、%d 个批次交接给 %s", cardN, batchN, toName)
+	if m.Bool("disable_from") {
+		_, _ = s.db.Exec(ctx, `UPDATE admins SET disabled=TRUE WHERE id=$1`, fromID)
+		_, _ = s.db.Exec(ctx, `DELETE FROM sessions WHERE username=$1`, fromName)
+		after["disabled"] = true
+		msg += "，并已停用 " + fromName
+	}
+	s.auditAdmin(ctx, fromID, fromName, actor.Name, "handover", clientIP(r), before, after)
 	s.addLog(ctx, "default", "user_handover", "", "", clientIP(r),
 		fmt.Sprintf("把 %s 的 %d 张卡密、%d 个批次交接给 %s", fromName, cardN, batchN, toName), actor.Name)
-	ok(w, map[string]any{"message": fmt.Sprintf("已把 %d 张卡密、%d 个批次交接给 %s", cardN, batchN, toName), "cards": cardN, "batches": batchN})
+	ok(w, map[string]any{"message": msg, "cards": cardN, "batches": batchN})
+}
+
+// apiUsersHandoverPreview 交接前预览：先统计待交接的卡密与批次数量，避免误操作。
+func (s *Server) apiUsersHandoverPreview(w http.ResponseWriter, r *http.Request) {
+	actor := s.authAdmin(w, r, "read")
+	if actor == nil {
+		return
+	}
+	if !s.canAccessUsers(actor) {
+		fail(w, 403, "forbidden", "无权限管理团队成员")
+		return
+	}
+	ctx := r.Context()
+	fromID := queryInt(r, "from_id", 0)
+	fromName, _, okFrom := s.manageableTarget(ctx, actor, fromID)
+	if !okFrom {
+		fail(w, 403, "forbidden", "只能查看自己或下级账号的数据")
+		return
+	}
+	var cardN, batchN int64
+	_ = s.db.QueryRow(ctx, `SELECT COUNT(*) FROM cards WHERE created_by=$1`, fromName).Scan(&cardN)
+	_ = s.db.QueryRow(ctx, `SELECT COUNT(*) FROM batches WHERE created_by=$1`, fromName).Scan(&batchN)
+	ok(w, map[string]any{"username": fromName, "cards": cardN, "batches": batchN})
 }
 
 // ---------- 会话管理 ----------
@@ -280,21 +340,28 @@ func (s *Server) apiUsersSessions(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403, "forbidden", "只能查看自己及下级账号的会话")
 		return
 	}
-	rows, err := s.db.Query(ctx, `SELECT created_at,expires_at,ip,ua FROM sessions WHERE username=$1 AND expires_at>$2 ORDER BY created_at DESC LIMIT 50`, name, nowUnix())
+	now := nowUnix()
+	rows, err := s.db.Query(ctx, `SELECT created_at,expires_at,ip,ua,COALESCE(NULLIF(last_seen_at,0),created_at) FROM sessions WHERE username=$1 AND expires_at>$2 ORDER BY COALESCE(NULLIF(last_seen_at,0),created_at) DESC LIMIT 50`, name, now)
 	if err != nil {
 		fail(w, 500, "server_error", "查询失败")
 		return
 	}
 	defer rows.Close()
 	items := []map[string]any{}
+	online := 0
 	for rows.Next() {
-		var created, expires int64
+		var created, expires, seen int64
 		var ip, ua string
-		if err := rows.Scan(&created, &expires, &ip, &ua); err == nil {
-			items = append(items, map[string]any{"created_at": created, "expires_at": expires, "ip": ip, "ua": ua})
+		if err := rows.Scan(&created, &expires, &ip, &ua, &seen); err == nil {
+			active := now-seen <= onlineWindow
+			if active {
+				online++
+			}
+			items = append(items, map[string]any{"created_at": created, "expires_at": expires, "ip": ip, "ua": ua,
+				"last_seen_at": seen, "online": active})
 		}
 	}
-	ok(w, map[string]any{"username": name, "items": items, "online": len(items)})
+	ok(w, map[string]any{"username": name, "items": items, "online": online, "total": len(items)})
 }
 
 func (s *Server) apiUsersKick(w http.ResponseWriter, r *http.Request) {
@@ -421,14 +488,40 @@ func (s *Server) apiUsersPerformance(w http.ResponseWriter, r *http.Request) {
 	batchStats := map[string][2]int64{}
 	deviceStats := map[string]int64{}
 	onlineStats := map[string]int64{}
-	today := dayStart(nowUnix())
+	// 时间范围：today(默认) / 7d / 30d / all
+	rangeKey := strings.TrimSpace(queryStr(r, "range"))
+	since := dayStart(nowUnix())
+	rangeLabel := "今天"
+	switch rangeKey {
+	case "", "today":
+		rangeKey = "today"
+	case "7d":
+		since = dayStart(nowUnix()) - 6*86400
+		rangeLabel = "近 7 天"
+	case "30d":
+		since = dayStart(nowUnix()) - 29*86400
+		rangeLabel = "近 30 天"
+	case "all":
+		since = 0
+		rangeLabel = "全部时间"
+	default:
+		rangeKey = "today"
+	}
+	appID := strings.TrimSpace(queryStr(r, "app_id"))
 	if list != "" {
-		if r1, err := s.db.Query(ctx, `SELECT COALESCE(NULLIF(c.created_by,''), b.created_by, '') AS owner, COUNT(*),
+		cardsSQL := `SELECT COALESCE(NULLIF(c.created_by,''), b.created_by, '') AS owner, COUNT(*),
 			COUNT(*) FILTER (WHERE c.bound_device<>''),
 			COUNT(*) FILTER (WHERE c.created_at>=$1),
 			COUNT(*) FILTER (WHERE c.activated_at>=$1)
 			FROM cards c LEFT JOIN batches b ON b.batch_no=c.batch_no AND c.batch_no<>''
-			WHERE COALESCE(NULLIF(c.created_by,''), b.created_by, '') IN (`+list+`) GROUP BY 1`, today); err == nil {
+			WHERE COALESCE(NULLIF(c.created_by,''), b.created_by, '') IN (` + list + `)`
+		cargs := []any{since}
+		if appID != "" {
+			cardsSQL += ` AND c.app_id=$2`
+			cargs = append(cargs, appID)
+		}
+		cardsSQL += ` GROUP BY 1`
+		if r1, err := s.db.Query(ctx, cardsSQL, cargs...); err == nil {
 			for r1.Next() {
 				var by string
 				var cs cardStat
@@ -438,7 +531,14 @@ func (s *Server) apiUsersPerformance(w http.ResponseWriter, r *http.Request) {
 			}
 			r1.Close()
 		}
-		if r2, err := s.db.Query(ctx, `SELECT created_by, COUNT(*), COALESCE(SUM(count),0) FROM batches WHERE created_by IN (`+list+`) GROUP BY created_by`); err == nil {
+		batchSQL := `SELECT created_by, COUNT(*), COALESCE(SUM(count),0) FROM batches WHERE created_by IN (` + list + `)`
+		bargs := []any{}
+		if appID != "" {
+			batchSQL += ` AND app_id=$1`
+			bargs = append(bargs, appID)
+		}
+		batchSQL += ` GROUP BY created_by`
+		if r2, err := s.db.Query(ctx, batchSQL, bargs...); err == nil {
 			for r2.Next() {
 				var by string
 				var c, n int64
@@ -448,10 +548,17 @@ func (s *Server) apiUsersPerformance(w http.ResponseWriter, r *http.Request) {
 			}
 			r2.Close()
 		}
-		if r3, err := s.db.Query(ctx, `SELECT COALESCE(NULLIF(c.created_by,''), b.created_by, '') AS owner, COUNT(DISTINCT cd.device)
+		devSQL := `SELECT COALESCE(NULLIF(c.created_by,''), b.created_by, '') AS owner, COUNT(DISTINCT cd.device)
 			FROM card_devices cd JOIN cards c ON c.nkey=cd.nkey
 			LEFT JOIN batches b ON b.batch_no=c.batch_no AND c.batch_no<>''
-			WHERE COALESCE(NULLIF(c.created_by,''), b.created_by, '') IN (`+list+`) GROUP BY 1`); err == nil {
+			WHERE COALESCE(NULLIF(c.created_by,''), b.created_by, '') IN (` + list + `)`
+		dargs := []any{}
+		if appID != "" {
+			devSQL += ` AND c.app_id=$1`
+			dargs = append(dargs, appID)
+		}
+		devSQL += ` GROUP BY 1`
+		if r3, err := s.db.Query(ctx, devSQL, dargs...); err == nil {
 			for r3.Next() {
 				var by string
 				var n int64
@@ -462,7 +569,7 @@ func (s *Server) apiUsersPerformance(w http.ResponseWriter, r *http.Request) {
 			r3.Close()
 		}
 	}
-	if r4, err := s.db.Query(ctx, `SELECT username, COUNT(*) FROM sessions WHERE expires_at>$1 GROUP BY username`, nowUnix()); err == nil {
+	if r4, err := s.db.Query(ctx, `SELECT username, COUNT(*) FROM sessions WHERE expires_at>$1 AND COALESCE(NULLIF(last_seen_at,0),created_at)>$2 GROUP BY username`, nowUnix(), nowUnix()-onlineWindow); err == nil {
 		for r4.Next() {
 			var name string
 			var n int64
@@ -505,7 +612,8 @@ func (s *Server) apiUsersPerformance(w http.ResponseWriter, r *http.Request) {
 		}
 		return ci > cj
 	})
-	ok(w, map[string]any{"items": items, "totals": map[string]any{"cards": totalCards, "used": totalUsed, "today": totalToday, "devices": totalDevices}})
+	ok(w, map[string]any{"items": items, "range": rangeKey, "range_label": rangeLabel, "app_id": appID,
+		"totals": map[string]any{"cards": totalCards, "used": totalUsed, "today": totalToday, "devices": totalDevices}})
 }
 
 // ---------- 批量操作 ----------
@@ -561,8 +669,84 @@ func (s *Server) apiUsersBatch(w http.ResponseWriter, r *http.Request) {
 	}
 	var appScope []string
 	quota := int(m.Int("sub_quota"))
+	templateKey := strings.TrimSpace(m.Str("template"))
+	parentID := m.Int("parent_id")
+	var tpl map[string]any
+	if action == "template" {
+		for _, t := range s.userTemplates(ctx) {
+			if auditValueText(t["key"]) == templateKey {
+				tpl = t
+				break
+			}
+		}
+		if tpl == nil {
+			fail(w, 400, "bad_template", "权限模板不存在，请刷新后重试")
+			return
+		}
+		tplRole, _ := tpl["role"].(string)
+		if !validRole(tplRole) {
+			fail(w, 400, "bad_template", "模板角色不合法")
+			return
+		}
+		if !actor.RoleIsOwner() {
+			if roleLevel(tplRole) > roleLevel(actor.Role) {
+				fail(w, 403, "role_escalation", "模板角色高于你自己的角色等级")
+				return
+			}
+			mine := s.actorModuleSet(actor)
+			for _, k := range toStringList(tpl["perms"]) {
+				if !mine[k] {
+					fail(w, 403, "perm_escalation", "模板包含你无权授予的模块（"+moduleLabel(k)+"）")
+					return
+				}
+			}
+			if len(actor.AppScope) > 0 {
+				mineApps := map[string]bool{}
+				for _, a := range actor.AppScope {
+					mineApps[a] = true
+				}
+				for _, a := range normalizeAppIDs(toStringList(tpl["app_scope"])) {
+					if !mineApps[a] {
+						fail(w, 403, "app_escalation", "模板包含你无权授予的应用（"+a+"）")
+						return
+					}
+				}
+			}
+		}
+	}
+	if action == "parent" {
+		if !actor.RoleIsOwner() {
+			fail(w, 403, "forbidden", "只有所有者可以批量调整上级归属")
+			return
+		}
+		if parentID < 0 {
+			fail(w, 400, "bad_parent", "上级参数不合法")
+			return
+		}
+		if containsID(ids, parentID) {
+			fail(w, 400, "bad_parent", "不能把成员移动到被移动的成员下面")
+			return
+		}
+		if parentID > 0 {
+			var pname, prole string
+			var pquota int
+			if err := s.db.QueryRow(ctx, `SELECT username,role,COALESCE(sub_quota,0) FROM admins WHERE id=$1`, parentID).Scan(&pname, &prole, &pquota); err != nil {
+				fail(w, 400, "bad_parent", "指定的上级账号不存在")
+				return
+			}
+			if prole != "owner" {
+				var used int64
+				_ = s.db.QueryRow(ctx, `SELECT COUNT(*) FROM admins WHERE parent_id=$1`, parentID).Scan(&used)
+				if int(used)+len(ids) > pquota {
+					fail(w, 400, "quota_exceeded", "上级「"+pname+"」的可开下级名额不足（"+itoa(int(used))+"/"+itoa(pquota)+"）")
+					return
+				}
+			}
+		}
+	}
 	switch action {
 	case "disable", "enable":
+	case "template", "parent":
 	case "app_scope":
 		appScope = normalizeAppIDs(m.Strings("app_scope"))
 		if !actor.RoleIsOwner() && len(actor.AppScope) > 0 {
@@ -616,6 +800,22 @@ func (s *Server) apiUsersBatch(w http.ResponseWriter, r *http.Request) {
 			_, execErr = s.db.Exec(ctx, `UPDATE admins SET app_scope=$1 WHERE id=$2`, appScopeString(appScope), id)
 		case "sub_quota":
 			_, execErr = s.db.Exec(ctx, `UPDATE admins SET sub_quota=$1 WHERE id=$2`, quota, id)
+		case "template":
+			tplRole, _ := tpl["role"].(string)
+			permStr := moduleListString(toStringList(tpl["perms"]))
+			appStr := appScopeString(normalizeAppIDs(toStringList(tpl["app_scope"])))
+			if tplRole == "owner" {
+				permStr, appStr = "", ""
+			}
+			_, execErr = s.db.Exec(ctx, `UPDATE admins SET role=$1,perms=$2,app_scope=$3 WHERE id=$4`, tplRole, permStr, appStr, id)
+			_, _ = s.db.Exec(ctx, `DELETE FROM sessions WHERE username=$1`, name)
+		case "parent":
+			if id == parentID || (parentID > 0 && containsID(s.descendantIDs(ctx, id), parentID)) {
+				// 不能把自己挂到自己或自己的下级下面
+				skipped++
+				continue
+			}
+			_, execErr = s.db.Exec(ctx, `UPDATE admins SET parent_id=$1 WHERE id=$2`, parentID, id)
 		}
 		if execErr != nil {
 			skipped++
@@ -664,8 +864,9 @@ func sanitizeUserTemplates(raw []map[string]any) []map[string]any {
 			key = "tpl" + itoa(i+1)
 		}
 		perms := normalizeModules(toStringList(t["perms"]))
+		apps := normalizeAppIDs(toStringList(t["app_scope"]))
 		out = append(out, map[string]any{"key": key, "name": name, "role": role,
-			"desc": strings.TrimSpace(auditValueText(t["desc"])), "perms": perms})
+			"desc": strings.TrimSpace(auditValueText(t["desc"])), "perms": perms, "app_scope": apps})
 	}
 	return out
 }
@@ -716,7 +917,13 @@ func (s *Server) apiUsersTemplates(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403, "forbidden", "无权限管理团队成员")
 		return
 	}
-	ok(w, map[string]any{"items": s.userTemplates(r.Context()), "modules": permModules})
+	items := s.userTemplates(r.Context())
+	label := "当前权限模板"
+	if queryStr(r, "defaults") == "1" {
+		items = defaultUserTemplates()
+		label = "系统默认权限模板"
+	}
+	ok(w, map[string]any{"items": items, "modules": permModules, "source": label})
 }
 
 func (s *Server) apiUsersTemplatesSave(w http.ResponseWriter, r *http.Request) {
@@ -749,6 +956,10 @@ func (s *Server) apiUsersTemplatesSave(w http.ResponseWriter, r *http.Request) {
 	}
 	isOwner := actor.Role == "owner"
 	mine := s.actorModuleSet(actor)
+	mineApps := map[string]bool{}
+	for _, a := range actor.AppScope {
+		mineApps[a] = true
+	}
 	for _, t := range items {
 		role, _ := t["role"].(string)
 		if !isOwner && roleLevel(role) > roleLevel(actor.Role) {
@@ -761,11 +972,22 @@ func (s *Server) apiUsersTemplatesSave(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if !isOwner && len(actor.AppScope) > 0 {
+			for _, a := range toStringList(t["app_scope"]) {
+				if !mineApps[a] {
+					fail(w, 403, "app_escalation", "模板包含你无权授予的应用（"+a+"）")
+					return
+				}
+			}
+		}
 	}
+	oldItems := s.userTemplates(ctx)
 	if err := s.setSetting(ctx, "user_templates", jsonStr(items)); err != nil {
 		fail(w, 500, "server_error", "保存失败")
 		return
 	}
 	s.addLog(ctx, "default", "user_templates", "", "", clientIP(r), "更新权限模板（"+itoa(len(items))+" 个）", actor.Name)
+	s.auditAdmin(ctx, actor.ID, actor.Name, actor.Name, "templates", clientIP(r),
+		map[string]any{"user_templates": int64(len(oldItems))}, map[string]any{"user_templates": int64(len(items))})
 	ok(w, map[string]any{"message": "权限模板已保存", "items": items})
 }

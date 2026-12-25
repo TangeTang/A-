@@ -469,6 +469,12 @@ CREATE TABLE IF NOT EXISTS admin_logins (
   created_at BIGINT NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_admin_logins_user ON admin_logins(username, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_admin_logins_created ON admin_logins(created_at);
+
+-- 会话活跃时间与索引：用于判定「真实在线」与单账号会话上限
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_seen_at BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(username, expires_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 `
 
 const defaultPaymentChannels = `[
